@@ -213,7 +213,7 @@ class DouYinCrawler(AbstractCrawler):
                 if not search_only and page_aweme_list:
                     await self.batch_get_note_comments(page_aweme_list)
 
-                if fetched_for_kw >= max_notes:
+                if fetched_for_kw >= max_notes or (search_only and max_notes <= dy_limit_count):
                     break
                 # Sleep after each page navigation
                 slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
