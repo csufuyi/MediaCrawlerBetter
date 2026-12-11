@@ -161,7 +161,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
         if search_only:
             utils.logger.info("[XiaoHongShuCrawler.search] search_only mode enabled: skip detail & comments")
 
-        for keyword in config.KEYWORDS.split(","):
+        kw_list = [k for k in config.KEYWORDS.split(",") if k.strip()]
+        for kw_idx, keyword in enumerate(kw_list):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[XiaoHongShuCrawler.search] Current search keyword: {keyword}")
             page = 1
@@ -269,6 +270,9 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 except DataFetchError:
                     utils.logger.error("[XiaoHongShuCrawler.search] Get note detail error")
                     break
+            if kw_idx < len(kw_list) - 1:
+                slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                utils.logger.info(f"[XiaoHongShuCrawler.search] Sleeping for {slept} seconds before next keyword")
 
     async def get_creators_and_notes(self) -> None:
         """Get creator's notes and retrieve their comment information."""

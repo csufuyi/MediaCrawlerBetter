@@ -148,7 +148,8 @@ class DouYinCrawler(AbstractCrawler):
         if search_only:
             utils.logger.info("[DouYinCrawler.search] search_only mode enabled: skip media & comments")
 
-        for keyword in config.KEYWORDS.split(","):
+        kw_list = [k for k in config.KEYWORDS.split(",") if k.strip()]
+        for kw_idx, keyword in enumerate(kw_list):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
@@ -218,6 +219,9 @@ class DouYinCrawler(AbstractCrawler):
                 slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
                 utils.logger.info(f"[DouYinCrawler.search] Sleeping for {slept} seconds after page {page-1}")
             utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
+            if kw_idx < len(kw_list) - 1:
+                slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                utils.logger.info(f"[DouYinCrawler.search] Sleeping for {slept} seconds before next keyword")
 
     async def get_specified_awemes(self):
         """Get the information and comments of the specified post from URLs or IDs"""
