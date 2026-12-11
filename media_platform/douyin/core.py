@@ -36,7 +36,7 @@ from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
-from tools import utils
+from tools import crawl_opt, utils
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -102,6 +102,9 @@ class DouYinCrawler(AbstractCrawler):
 
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
             if not await self.dy_client.pong(browser_context=self.browser_context):
+                if crawl_opt.fail_on_login_expired():
+                    utils.logger.error("[DouYinCrawler] LOGIN_EXPIRED: 抖音登录已失效，请重新扫码登录（已设置 MC_FAIL_ON_LOGIN_EXPIRED=1，立即退出不等待）")
+                    raise SystemExit(3)
                 login_obj = DouYinLogin(
                     login_type=config.LOGIN_TYPE,
                     login_phone="",  # you phone number
@@ -115,31 +118,44 @@ class DouYinCrawler(AbstractCrawler):
                     urls=self.cookie_urls,
                 )
             crawler_type_var.set(config.CRAWLER_TYPE)
-            if config.CRAWLER_TYPE == "search":
-                # Search for notes and retrieve their comment information.
-                await self.search()
-            elif config.CRAWLER_TYPE == "detail":
-                # Get the information and comments of the specified post
-                await self.get_specified_awemes()
-            elif config.CRAWLER_TYPE == "creator":
-                # Get the information and comments of the specified creator
-                await self.get_creators_and_videos()
+            try:
+                if config.CRAWLER_TYPE == "search":
+                    # Search for notes and retrieve their comment information.
+                    await self.search()
+                elif config.CRAWLER_TYPE == "detail":
+                    # Get the information and comments of the specified post
+                    await self.get_specified_awemes()
+                elif config.CRAWLER_TYPE == "creator":
+                    # Get the information and comments of the specified creator
+                    await self.get_creators_and_videos()
+            finally:
+                utils.logger.info(f"[ReqCounter] dy {self.dy_client.req_counter.summary()}")
 
             utils.logger.info("[DouYinCrawler.start] Douyin Crawler finished ...")
 
     async def search(self) -> None:
         utils.logger.info("[DouYinCrawler.search] Begin search douyin keywords")
-        dy_limit_count = 10  # douyin limit page fixed value
-        if config.CRAWLER_MAX_NOTES_COUNT < dy_limit_count:
-            config.CRAWLER_MAX_NOTES_COUNT = dy_limit_count
+        dy_limit_count = 15  # 抖音搜索接口 count=15，步长对齐 15 消除每页 5 条重复（原为 10）
+        max_notes = max(1, int(config.CRAWLER_MAX_NOTES_COUNT))
         start_page = config.START_PAGE  # start page number
+        search_only = crawl_opt.search_only()
+        skip_seen = crawl_opt.skip_seen_enabled() and not search_only
+        delta_thr = crawl_opt.comment_delta()
+        min_cmt = crawl_opt.min_comments()
+        seen = crawl_opt.load_seen("dy") if skip_seen else {}
+        if skip_seen:
+            utils.logger.info(f"[DouYinCrawler.search] skip_seen enabled: {len(seen)} awemes loaded, comment_delta={delta_thr}")
+        if search_only:
+            utils.logger.info("[DouYinCrawler.search] search_only mode enabled: skip media & comments")
+
         for keyword in config.KEYWORDS.split(","):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
             page = 0
+            fetched_for_kw = 0
             dy_search_id = ""
-            while (page - start_page + 1) * dy_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
+            while fetched_for_kw < max_notes:
                 if page < start_page:
                     utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
                     page += 1
@@ -148,7 +164,7 @@ class DouYinCrawler(AbstractCrawler):
                     utils.logger.info(f"[DouYinCrawler.search] search douyin keyword: {keyword}, page: {page}")
                     posts_res = await self.dy_client.search_info_by_keyword(
                         keyword=keyword,
-                        offset=page * dy_limit_count - dy_limit_count,
+                        offset=(page - 1) * dy_limit_count,
                         publish_time=PublishTimeType(config.PUBLISH_TIME_TYPE),
                         search_id=dy_search_id,
                     )
@@ -165,22 +181,42 @@ class DouYinCrawler(AbstractCrawler):
                     break
                 dy_search_id = posts_res.get("extra", {}).get("logid", "")
                 page_aweme_list = []
+                skipped_cmt = 0
                 for post_item in posts_res.get("data"):
+                    if fetched_for_kw >= max_notes:
+                        break
                     try:
                         aweme_info: Dict = (post_item.get("aweme_info") or post_item.get("aweme_mix_info", {}).get("mix_items")[0])
                     except TypeError:
                         continue
-                    aweme_list.append(aweme_info.get("aweme_id", ""))
-                    page_aweme_list.append(aweme_info.get("aweme_id", ""))
+                    aid = str(aweme_info.get("aweme_id", ""))
+                    if not aid:
+                        continue
+                    fetched_for_kw += 1
+                    aweme_list.append(aid)
                     await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
+                    if search_only:
+                        continue
                     await self.download_media(aweme_item=aweme_info)
-                
-                # Batch get note comments for the current page
-                await self.batch_get_note_comments(page_aweme_list)
+                    cur_cmt = crawl_opt.parse_count((aweme_info.get("statistics") or {}).get("comment_count"))
+                    if cur_cmt < min_cmt or (skip_seen and aid in seen and (cur_cmt - seen[aid]) < delta_thr):
+                        skipped_cmt += 1
+                    else:
+                        page_aweme_list.append(aid)
+                        if skip_seen:
+                            seen[aid] = cur_cmt
+                if skipped_cmt:
+                    utils.logger.info(f"[DouYinCrawler.search] page {page-1}: skipped comments for {skipped_cmt} seen awemes, fetching {len(page_aweme_list)}")
 
+                # Batch get note comments for the current page
+                if not search_only and page_aweme_list:
+                    await self.batch_get_note_comments(page_aweme_list)
+
+                if fetched_for_kw >= max_notes:
+                    break
                 # Sleep after each page navigation
-                await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
-                utils.logger.info(f"[DouYinCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
+                slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                utils.logger.info(f"[DouYinCrawler.search] Sleeping for {slept} seconds after page {page-1}")
             utils.logger.info(f"[DouYinCrawler.search] keyword:{keyword}, aweme_list:{aweme_list}")
 
     async def get_specified_awemes(self):

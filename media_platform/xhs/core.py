@@ -38,13 +38,14 @@ from media_downloader import MediaDownloader
 from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
-from tools import utils
+from tools import crawl_opt, utils
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
 from . import media as xhs_media
 from .client import XiaoHongShuClient
 from .exception import (
+    CaptchaError,
     DataFetchError,
     IPBlockError,
     NoteNotFoundError,
@@ -110,6 +111,9 @@ class XiaoHongShuCrawler(AbstractCrawler):
             # Create a client to interact with the Xiaohongshu website.
             self.xhs_client = await self.create_xhs_client(httpx_proxy_format)
             if not await self.xhs_client.pong():
+                if crawl_opt.fail_on_login_expired():
+                    utils.logger.error("[XiaoHongShuCrawler] LOGIN_EXPIRED: 小红书登录已失效，请重新扫码登录（已设置 MC_FAIL_ON_LOGIN_EXPIRED=1，立即退出不等待）")
+                    raise SystemExit(3)
                 login_obj = XiaoHongShuLogin(
                     login_type=config.LOGIN_TYPE,
                     login_phone="",  # input your phone number
@@ -124,33 +128,46 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 )
 
             crawler_type_var.set(config.CRAWLER_TYPE)
-            if config.CRAWLER_TYPE == "search":
-                # Search for notes and retrieve their comment information.
-                await self.search()
-            elif config.CRAWLER_TYPE == "detail":
-                # Get the information and comments of the specified post
-                await self.get_specified_notes()
-            elif config.CRAWLER_TYPE == "creator":
-                # Get creator's information and their notes and comments
-                await self.get_creators_and_notes()
-            else:
-                pass
+            try:
+                if config.CRAWLER_TYPE == "search":
+                    # Search for notes and retrieve their comment information.
+                    await self.search()
+                elif config.CRAWLER_TYPE == "detail":
+                    # Get the information and comments of the specified post
+                    await self.get_specified_notes()
+                elif config.CRAWLER_TYPE == "creator":
+                    # Get creator's information and their notes and comments
+                    await self.get_creators_and_notes()
+                else:
+                    pass
+            finally:
+                utils.logger.info(f"[ReqCounter] xhs {self.xhs_client.req_counter.summary()}")
 
             utils.logger.info("[XiaoHongShuCrawler.start] Xhs Crawler finished ...")
 
     async def search(self) -> None:
         """Search for notes and retrieve their comment information."""
         utils.logger.info("[XiaoHongShuCrawler.search] Begin search Xiaohongshu keywords")
-        xhs_limit_count = 20  # Xiaohongshu limit page fixed value
-        if config.CRAWLER_MAX_NOTES_COUNT < xhs_limit_count:
-            config.CRAWLER_MAX_NOTES_COUNT = xhs_limit_count
+        xhs_limit_count = 20  # 小红书搜索接口每页固定 20 条，不再强行抬高 CRAWLER_MAX_NOTES_COUNT
+        max_notes = max(1, int(config.CRAWLER_MAX_NOTES_COUNT))
         start_page = config.START_PAGE
+        search_only = crawl_opt.search_only()
+        skip_seen = crawl_opt.skip_seen_enabled() and not search_only
+        delta_thr = crawl_opt.comment_delta()
+        min_cmt = crawl_opt.min_comments()
+        seen = crawl_opt.load_seen("xhs") if skip_seen else {}
+        if skip_seen:
+            utils.logger.info(f"[XiaoHongShuCrawler.search] skip_seen enabled: {len(seen)} notes loaded, comment_delta={delta_thr}")
+        if search_only:
+            utils.logger.info("[XiaoHongShuCrawler.search] search_only mode enabled: skip detail & comments")
+
         for keyword in config.KEYWORDS.split(","):
             source_keyword_var.set(keyword)
             utils.logger.info(f"[XiaoHongShuCrawler.search] Current search keyword: {keyword}")
             page = 1
+            fetched_for_kw = 0
             search_id = get_search_id()
-            while (page - start_page + 1) * xhs_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
+            while fetched_for_kw < max_notes:
                 if page < start_page:
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Skip page {page}")
                     page += 1
@@ -164,12 +181,46 @@ class XiaoHongShuCrawler(AbstractCrawler):
                         keyword=keyword,
                         search_id=search_id,
                         page=page,
+                        page_size=min(xhs_limit_count, max_notes - fetched_for_kw) if page == start_page and max_notes < xhs_limit_count else xhs_limit_count,
                         sort=(SearchSortType(config.SORT_TYPE) if config.SORT_TYPE != "" else SearchSortType.GENERAL),
                     )
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Search notes response: {notes_res}")
-                    if not notes_res or not notes_res.get("has_more", False):
+                    raw_items = [p for p in (notes_res or {}).get("items", []) if p.get("model_type") not in ("rec_query", "hot_query")]
+                    if not raw_items:
                         utils.logger.info("[XiaoHongShuCrawler.search] No more content!")
                         break
+                    remaining = max_notes - fetched_for_kw
+                    page_items = raw_items[:remaining]
+                    fetched_for_kw += len(page_items)
+
+                    if search_only:
+                        for post_item in page_items:
+                            card_note = crawl_opt.xhs_search_card_to_note(post_item)
+                            if card_note.get("note_id"):
+                                await xhs_store.update_xhs_note(card_note)
+                        page += 1
+                        if not notes_res.get("has_more", False) or fetched_for_kw >= max_notes:
+                            break
+                        slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                        utils.logger.info(f"[XiaoHongShuCrawler.search] Sleeping for {slept} seconds after page {page-1}")
+                        continue
+
+                    need_detail = []
+                    skipped_detail = 0
+                    for post_item in page_items:
+                        nid = str(post_item.get("id") or "")
+                        if skip_seen and nid and nid in seen:
+                            skipped_detail += 1
+                            cur_cmt = crawl_opt.parse_count(((post_item.get("note_card") or {}).get("interact_info") or {}).get("comment_count"))
+                            if config.ENABLE_GET_COMMENTS and (cur_cmt - seen[nid]) >= delta_thr:
+                                note_ids.append(nid)
+                                xsec_tokens.append(post_item.get("xsec_token") or "")
+                                seen[nid] = cur_cmt
+                        else:
+                            need_detail.append(post_item)
+                    if skipped_detail:
+                        utils.logger.info(f"[XiaoHongShuCrawler.search] page {page}: skipped {skipped_detail} seen details, fetching {len(need_detail)} new details, {len(note_ids)} comment topups")
+
                     semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
                     task_list = [
                         self.get_note_detail_async_task(
@@ -177,25 +228,44 @@ class XiaoHongShuCrawler(AbstractCrawler):
                             xsec_source=post_item.get("xsec_source"),
                             xsec_token=post_item.get("xsec_token"),
                             semaphore=semaphore,
-                        ) for post_item in notes_res.get("items", {}) if post_item.get("model_type") not in ("rec_query", "hot_query")
+                        ) for post_item in need_detail
                     ]
                     note_details = await asyncio.gather(*task_list, return_exceptions=True)
+                    captcha_hit = False
                     for note_detail in note_details:
+                        if isinstance(note_detail, CaptchaError):
+                            captcha_hit = True
+                            break
                         if isinstance(note_detail, BaseException):
                             utils.logger.warning(f"[POC] 跳过失败项: {note_detail}")
                             continue
                         if note_detail:
                             await xhs_store.update_xhs_note(note_detail)
                             await self.download_media(note_detail)
-                            note_ids.append(note_detail.get("note_id"))
-                            xsec_tokens.append(note_detail.get("xsec_token"))
-                    page += 1
-                    utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {note_details}")
-                    await self.batch_get_note_comments(note_ids, xsec_tokens)
+                            nid = str(note_detail.get("note_id") or "")
+                            cur_cmt = crawl_opt.parse_count((note_detail.get("interact_info") or {}).get("comment_count"))
+                            if cur_cmt >= min_cmt:
+                                note_ids.append(nid)
+                                xsec_tokens.append(note_detail.get("xsec_token"))
+                            if skip_seen and nid:
+                                seen[nid] = cur_cmt
+                    if captcha_hit:
+                        utils.logger.error("[XiaoHongShuCrawler.search] CAPTCHA hit in detail fetch, aborting immediately")
+                        return
 
+                    page += 1
+                    utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {len(note_details)}")
+                    if note_ids:
+                        await self.batch_get_note_comments(note_ids, xsec_tokens)
+
+                    if not notes_res.get("has_more", False) or fetched_for_kw >= max_notes:
+                        break
                     # Sleep after each page navigation
-                    await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
-                    utils.logger.info(f"[XiaoHongShuCrawler.search] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after page {page-1}")
+                    slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                    utils.logger.info(f"[XiaoHongShuCrawler.search] Sleeping for {slept} seconds after page {page-1}")
+                except CaptchaError:
+                    utils.logger.error("[XiaoHongShuCrawler.search] CAPTCHA hit, aborting immediately")
+                    return
                 except DataFetchError:
                     utils.logger.error("[XiaoHongShuCrawler.search] Get note detail error")
                     break
@@ -323,6 +393,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
             try:
                 try:
                     note_detail = await self.xhs_client.get_note_by_id(note_id, xsec_source, xsec_token)
+                except CaptchaError:
+                    raise
                 except RetryError:
                     pass
 
@@ -336,11 +408,13 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 note_detail.update({"xsec_token": xsec_token, "xsec_source": xsec_source})
 
                 # Sleep after fetching note detail
-                await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
-                utils.logger.info(f"[get_note_detail_async_task] Sleeping for {config.CRAWLER_MAX_SLEEP_SEC} seconds after fetching note {note_id}")
+                slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+                utils.logger.info(f"[get_note_detail_async_task] Sleeping for {slept} seconds after fetching note {note_id}")
 
                 return note_detail
 
+            except CaptchaError:
+                raise
             except NoteNotFoundError as ex:
                 utils.logger.warning(f"[XiaoHongShuCrawler.get_note_detail_async_task] Note not found: {note_id}, {ex}")
                 return None
@@ -374,14 +448,17 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 name=note_id,
             )
             task_list.append(task)
-        await asyncio.gather(*task_list, return_exceptions=True)
+        results = await asyncio.gather(*task_list, return_exceptions=True)
+        for r in results:
+            if isinstance(r, CaptchaError):
+                raise r
 
     async def get_comments(self, note_id: str, xsec_token: str, semaphore: asyncio.Semaphore):
         """Get note comments with keyword filtering and quantity limitation"""
         async with semaphore:
             utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Begin get note id comments {note_id}")
-            # Use fixed crawling interval
-            crawl_interval = config.CRAWLER_MAX_SLEEP_SEC
+            # Use jittered crawling interval
+            crawl_interval = crawl_opt.jitter_seconds(config.CRAWLER_MAX_SLEEP_SEC)
             await self.xhs_client.get_note_all_comments(
                 note_id=note_id,
                 xsec_token=xsec_token,
@@ -391,8 +468,8 @@ class XiaoHongShuCrawler(AbstractCrawler):
             )
 
             # Sleep after fetching comments
-            await asyncio.sleep(crawl_interval)
-            utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Sleeping for {crawl_interval} seconds after fetching comments for note {note_id}")
+            slept = await crawl_opt.smart_sleep(config.CRAWLER_MAX_SLEEP_SEC)
+            utils.logger.info(f"[XiaoHongShuCrawler.get_comments] Sleeping for {slept} seconds after fetching comments for note {note_id}")
 
     async def create_xhs_client(self, httpx_proxy: Optional[str]) -> XiaoHongShuClient:
         """Create Xiaohongshu client"""

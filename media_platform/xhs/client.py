@@ -37,11 +37,13 @@ import config
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools.crawl_opt import ReqCounter
 
 if TYPE_CHECKING:
     from proxy.proxy_ip_pool import ProxyIpPool
 
 from .exception import (
+    CaptchaError,
     DataFetchError,
     IPBlockError,
     NoteNotFoundError,
@@ -84,6 +86,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         self.playwright_page = playwright_page
         self.cookie_dict = cookie_dict
         self._extractor = XiaoHongShuExtractor()
+        self.req_counter = ReqCounter()
         # Initialize proxy pool (from ProxyRefreshMixin)
         self.init_proxy_pool(proxy_ip_pool)
 
@@ -128,7 +131,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         stop=stop_after_attempt(3),
         wait=wait_fixed(1),
         retry=retry_if_not_exception_type(
-            (NoteNotFoundError, IPBlockError, PlatformAccessError)
+            (NoteNotFoundError, IPBlockError, PlatformAccessError, CaptchaError)
         ),
     )
     async def request(self, method, url, **kwargs) -> Union[str, Any]:
@@ -144,6 +147,7 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
         """
         # Check if proxy is expired before each request
         await self._refresh_proxy_if_expired()
+        self.req_counter.inc(url)
 
         # return response.text
         return_response = kwargs.pop("return_response", False)
@@ -156,12 +160,12 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             )
 
         if response.status_code == 471 or response.status_code == 461:
-            # someday someone maybe will bypass captcha
-            verify_type = response.headers["Verifytype"]
-            verify_uuid = response.headers["Verifyuuid"]
+            # 验证码立即止损：抛 CaptchaError（不在重试范围，不走 HTML 兜底，整进程退出）
+            verify_type = response.headers.get("Verifytype", "")
+            verify_uuid = response.headers.get("Verifyuuid", "")
             msg = f"CAPTCHA appeared, request failed, Verifytype: {verify_type}, Verifyuuid: {verify_uuid}, Response: {response}"
             utils.logger.error(msg)
-            raise Exception(msg)
+            raise CaptchaError(msg)
 
         response_data: Optional[Dict] = None
         try:

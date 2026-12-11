@@ -35,3 +35,7 @@ class PlatformAccessError(RequestError):
 
 class NoteNotFoundError(RequestError):
     """Note does not exist or is abnormal"""
+
+
+class CaptchaError(RequestError):
+    """CAPTCHA appeared (HTTP 461/471) - must abort immediately without retry or fallback"""
