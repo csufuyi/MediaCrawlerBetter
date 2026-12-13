@@ -38,7 +38,7 @@ from media_downloader import MediaDownloader
 from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
-from tools import crawl_opt, utils
+from tools import crawl_opt, tab_reuse, utils
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -101,7 +101,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 # stealth.min.js is a js script to prevent the website from detecting the crawler.
                 await self.browser_context.add_init_script(path="libs/stealth.min.js")
 
-            self.context_page = await self.browser_context.new_page()
+            self.context_page = await tab_reuse.open_page(self.browser_context)
             # 小红书首页常因长连接/资源多导致 "load" 事件迟迟不触发，
             # 改用 domcontentloaded 并放宽超时，避免 goto 误判超时。
             await self.context_page.goto(
@@ -142,6 +142,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
                     pass
             finally:
                 utils.logger.info(f"[ReqCounter] xhs {self.xhs_client.req_counter.summary()}")
+                await tab_reuse.park_page(self.context_page)
 
             utils.logger.info("[XiaoHongShuCrawler.start] Xhs Crawler finished ...")
 

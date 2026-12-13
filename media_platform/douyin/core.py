@@ -36,7 +36,7 @@ from base.base_crawler import AbstractCrawler
 from media_downloader import MediaDownloader
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import douyin as douyin_store
-from tools import crawl_opt, utils
+from tools import crawl_opt, tab_reuse, utils
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -97,7 +97,7 @@ class DouYinCrawler(AbstractCrawler):
                 # stealth.min.js is a js script to prevent the website from detecting the crawler.
                 await self.browser_context.add_init_script(path="libs/stealth.min.js")
 
-            self.context_page = await self.browser_context.new_page()
+            self.context_page = await tab_reuse.open_page(self.browser_context)
             await self.context_page.goto(self.index_url, timeout=120000, wait_until="domcontentloaded")
 
             self.dy_client = await self.create_douyin_client(httpx_proxy_format)
@@ -130,6 +130,7 @@ class DouYinCrawler(AbstractCrawler):
                     await self.get_creators_and_videos()
             finally:
                 utils.logger.info(f"[ReqCounter] dy {self.dy_client.req_counter.summary()}")
+                await tab_reuse.park_page(self.context_page)
 
             utils.logger.info("[DouYinCrawler.start] Douyin Crawler finished ...")
 
