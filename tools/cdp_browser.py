@@ -24,8 +24,8 @@ import socket
 import httpx
 import signal
 import atexit
-from typing import Optional, Dict, Any
-from playwright.async_api import Browser, BrowserContext, Playwright
+from typing import Optional, Dict, Any, List
+from playwright.async_api import Browser, BrowserContext, Page, Playwright
 
 import config
 from tools.browser_launcher import BrowserLauncher
@@ -43,6 +43,7 @@ class CDPBrowserManager:
         self.browser_context: Optional[BrowserContext] = None
         self.debug_port: Optional[int] = None
         self._cleanup_registered = False
+        self._created_pages: List[Page] = []
 
     def _register_cleanup_handlers(self):
         """
@@ -441,6 +442,33 @@ class CDPBrowserManager:
                 return []
         return []
 
+    async def new_tab(self) -> Page:
+        """在当前复用的浏览器上下文中新建一个 tab 并登记，结束时仅关闭这些 tab，不关浏览器。"""
+        if not self.browser_context:
+            raise RuntimeError("Browser context not initialized")
+        page = await self.browser_context.new_page()
+        self._created_pages.append(page)
+        utils.logger.info(f"[CDPBrowserManager] Opened new tab in existing browser (tracked={len(self._created_pages)})")
+        return page
+
+    async def close_tabs(self) -> int:
+        """仅关闭本次由 MediaCrawler 新建的 tab，不影响已有浏览器和其它标签页。"""
+        closed = 0
+        pages = list(self._created_pages)
+        self._created_pages.clear()
+        for page in pages:
+            try:
+                if not page.is_closed():
+                    await page.close()
+                    closed += 1
+            except Exception as e:
+                error_msg = str(e).lower()
+                if "closed" not in error_msg and "disconnected" not in error_msg:
+                    utils.logger.warning(f"[CDPBrowserManager] Failed to close tab: {e}")
+        if closed:
+            utils.logger.info(f"[CDPBrowserManager] Closed {closed} created tab(s) (browser kept alive)")
+        return closed
+
     async def cleanup(self, force: bool = False):
         """
         Cleanup resources
@@ -449,29 +477,38 @@ class CDPBrowserManager:
             force: Whether to force cleanup browser process (ignoring AUTO_CLOSE_BROWSER config)
         """
         try:
-            # Close browser context
+            # Always close tabs created by this run first
+            await self.close_tabs()
+
+            # Close browser context (skip when reusing existing browser — never close shared default context)
             if self.browser_context:
-                try:
-                    # Check if context is already closed
-                    # Try to get page list, if fails means already closed
-                    try:
-                        pages = self.browser_context.pages
-                        if pages is not None:
-                            await self.browser_context.close()
-                            utils.logger.info("[CDPBrowserManager] Browser context closed")
-                    except:
-                        utils.logger.debug("[CDPBrowserManager] Browser context already closed")
-                except Exception as context_error:
-                    # Only log warning if error is not due to already being closed
-                    error_msg = str(context_error).lower()
-                    if "closed" not in error_msg and "disconnected" not in error_msg:
-                        utils.logger.warning(
-                            f"[CDPBrowserManager] Failed to close browser context: {context_error}"
-                        )
-                    else:
-                        utils.logger.debug(f"[CDPBrowserManager] Browser context already closed: {context_error}")
-                finally:
+                if config.CDP_CONNECT_EXISTING:
+                    utils.logger.info(
+                        "[CDPBrowserManager] Connected to existing browser, keeping shared browser context open"
+                    )
                     self.browser_context = None
+                else:
+                    try:
+                        # Check if context is already closed
+                        # Try to get page list, if fails means already closed
+                        try:
+                            pages = self.browser_context.pages
+                            if pages is not None:
+                                await self.browser_context.close()
+                                utils.logger.info("[CDPBrowserManager] Browser context closed")
+                        except:
+                            utils.logger.debug("[CDPBrowserManager] Browser context already closed")
+                    except Exception as context_error:
+                        # Only log warning if error is not due to already being closed
+                        error_msg = str(context_error).lower()
+                        if "closed" not in error_msg and "disconnected" not in error_msg:
+                            utils.logger.warning(
+                                f"[CDPBrowserManager] Failed to close browser context: {context_error}"
+                            )
+                        else:
+                            utils.logger.debug(f"[CDPBrowserManager] Browser context already closed: {context_error}")
+                    finally:
+                        self.browser_context = None
 
             # Disconnect browser
             if self.browser:

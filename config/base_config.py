@@ -83,8 +83,8 @@ BROWSER_LAUNCH_TIMEOUT = 60
 CDP_CONNECT_EXISTING = True
 
 # 程序结束时是否自动关闭浏览器
-# 设置为 False 可以保持浏览器运行，方便调试
-AUTO_CLOSE_BROWSER = True
+# 设置为 False 可以保持浏览器运行，复用已有浏览器仅开关 tab
+AUTO_CLOSE_BROWSER = False
 
 # Data saving type option configuration, supports: csv, db, json, jsonl, sqlite, excel, postgres. It is best to save to DB, with deduplication function.
 SAVE_DATA_OPTION = "jsonl"  # csv or db or json or jsonl or sqlite or excel or postgres
