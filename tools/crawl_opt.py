@@ -3,6 +3,7 @@
 - MC_FAIL_ON_LOGIN_EXPIRED=1 : 掉登录立即退出（exit code 3），不卡在等扫码（#19）
 - MC_SEARCH_ONLY=1           : 只翻搜索页，不拉详情和评论（#14）
 - MC_SKIP_SEEN=1             : 已采帖子跳过详情；评论只在评论数增长 >= MC_COMMENT_DELTA(默认10) 时补抓（#15-A）
+- 重复帖标记                 : 关键词重采或别的词搜到采过的帖子 → 写 data/<平台>/jsonl/dup_hits_<日期>.jsonl（始终开启）
 - MC_JITTER=1                : 请求间隔加随机抖动（默认 0.7x–1.35x，#15-G）
 - ReqCounter                 : 按接口统计本次运行真实请求数（#15）
 """
@@ -15,7 +16,7 @@ import json
 import os
 import random
 import re
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 def _env_on(name: str, default: bool = False) -> bool:
@@ -90,15 +91,22 @@ def parse_count(v) -> int:
     return int(num)
 
 
-def load_seen(platform: str, base_dir: Optional[str] = None) -> Dict[str, int]:
-    """扫描本地 jsonl，返回 {content_id: max_comment_count}。"""
+def _jsonl_root(platform: str, base_dir: Optional[str] = None) -> str:
+    sub = "douyin" if platform in ("dy", "douyin") else platform
+    return base_dir or os.path.join(os.getcwd(), "data", sub, "jsonl")
+
+
+def load_history(platform: str, base_dir: Optional[str] = None) -> Tuple[Dict[str, int], Dict[str, List[str]]]:
+    """扫描本地 search_contents_*.jsonl → ({content_id: 历史最大评论数}, {content_id: [命中过的关键词, 按首次出现排序]})。
+    重复帖标记（dup_hits）靠第二张表判断「同词重采 / 他词命中」。"""
     sub = "douyin" if platform in ("dy", "douyin") else platform
     id_key = "aweme_id" if sub == "douyin" else "note_id"
-    root = base_dir or os.path.join(os.getcwd(), "data", sub, "jsonl")
+    root = _jsonl_root(platform, base_dir)
     seen: Dict[str, int] = {}
+    kws: Dict[str, List[str]] = {}
     if not os.path.isdir(root):
-        return seen
-    for path in glob.glob(os.path.join(root, "search_contents_*.jsonl")):
+        return seen, kws
+    for path in sorted(glob.glob(os.path.join(root, "search_contents_*.jsonl"))):
         try:
             with open(path, encoding="utf-8", errors="ignore") as f:
                 for line in f:
@@ -115,9 +123,78 @@ def load_seen(platform: str, base_dir: Optional[str] = None) -> Dict[str, int]:
                     c = parse_count(d.get("comment_count"))
                     if cid not in seen or c > seen[cid]:
                         seen[cid] = c
+                    kw = str(d.get("source_keyword") or "").strip()
+                    lst = kws.setdefault(cid, [])
+                    if kw and kw not in lst:
+                        lst.append(kw)
         except OSError:
             continue
-    return seen
+    # 补上重复账本里记过的命中词（小红书重复帖不再写 search_contents，词只记在 dup_hits 里）
+    for path in sorted(glob.glob(os.path.join(root, "dup_hits_*.jsonl"))):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    cid, kw = str(d.get("content_id") or ""), str(d.get("keyword") or "")
+                    if cid and kw:
+                        lst = kws.setdefault(cid, [])
+                        if kw not in lst:
+                            lst.append(kw)
+        except OSError:
+            continue
+    return seen, kws
+
+
+def load_seen(platform: str, base_dir: Optional[str] = None) -> Dict[str, int]:
+    """扫描本地 jsonl，返回 {content_id: max_comment_count}。"""
+    return load_history(platform, base_dir)[0]
+
+
+def dup_type(prev_kws: List[str], keyword: str) -> str:
+    """同词重采：以前只被这个词采到过；他词命中：以前是别的词采到的；两者都有：同词重采+他词命中。"""
+    same = keyword in prev_kws
+    other = any(k != keyword for k in prev_kws)
+    if same and other:
+        return "同词重采+他词命中"
+    return "同词重采" if same else "他词命中"
+
+
+def record_dup(platform: str, content_id: str, keyword: str, prev_kws: List[str],
+               prev_cmt: Optional[int], cur_cmt: Optional[int], title: str = "", url: str = "",
+               action: str = "", base_dir: Optional[str] = None) -> dict:
+    """重复命中帖打标记：追加一行到 data/<平台>/jsonl/dup_hits_<日期>.jsonl，并打 [DupHit] 日志。
+    action：这次怎么处理的（跳过详情 / 补评论 / 照常入库 …），方便回看。"""
+    import datetime as _dt
+    rec = {
+        "platform": "douyin" if platform in ("dy", "douyin") else platform,
+        "content_id": content_id,
+        "keyword": keyword,
+        "dup_type": dup_type(prev_kws, keyword),
+        "prev_keywords": list(prev_kws),
+        "prev_comment_count": prev_cmt,
+        "comment_count": cur_cmt,
+        "title": (title or "")[:80],
+        "url": url,
+        "action": action,
+        "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    root = _jsonl_root(platform, base_dir)
+    try:
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, f"dup_hits_{_dt.date.today().isoformat()}.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    try:
+        from tools import utils as _u
+        _u.logger.info(f"[DupHit] {rec['platform']} {content_id} kw={keyword} {rec['dup_type']} "
+                       f"之前命中词={'、'.join(prev_kws) or '-'} 评论 {prev_cmt}→{cur_cmt} {action}")
+    except Exception:
+        pass
+    return rec
 
 
 def xhs_search_card_to_note(post_item: dict) -> dict:

@@ -115,6 +115,10 @@ async def update_douyin_aweme(aweme_item: Dict):
         "note_download_url": ",".join(extract_image_urls(aweme_item)),
         "source_keyword": source_keyword_var.get(),
     }
+    dup = aweme_item.get("_dup")
+    if dup:  # 重复帖标记：采过的作品又被搜到（同词重采 / 他词命中），见 tools/crawl_opt.record_dup
+        save_content_item.update(is_dup=True, dup_type=dup.get("dup_type"),
+                                 dup_prev_keywords=",".join(dup.get("prev_keywords") or []))
     if keep_post_author():  # 廖记补丁：帖子作者照原名写回（见 tools/user_hash.keep_post_author）
         save_content_item.update(user_id=user_info.get("uid"), sec_uid=user_info.get("sec_uid"),
                                  nickname=user_info.get("nickname"))

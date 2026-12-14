@@ -156,7 +156,10 @@ class XiaoHongShuCrawler(AbstractCrawler):
         skip_seen = crawl_opt.skip_seen_enabled() and not search_only
         delta_thr = crawl_opt.comment_delta()
         min_cmt = crawl_opt.min_comments()
-        seen = crawl_opt.load_seen("xhs") if skip_seen else {}
+        # 重复帖标记始终开启：历史（含今天前几批）采过的帖子再次被搜到就记一笔 dup_hits
+        seen, hist_kws = crawl_opt.load_history("xhs")
+        if not skip_seen:
+            seen = {}
         if skip_seen:
             utils.logger.info(f"[XiaoHongShuCrawler.search] skip_seen enabled: {len(seen)} notes loaded, comment_delta={delta_thr}")
         if search_only:
@@ -169,6 +172,7 @@ class XiaoHongShuCrawler(AbstractCrawler):
             page = 1
             fetched_for_kw = 0
             search_id = get_search_id()
+            dup_done_kw = set()  # 本词内已判过重复的帖子（翻页偶有重复，不重复记）
             while fetched_for_kw < max_notes:
                 if page < start_page:
                     utils.logger.info(f"[XiaoHongShuCrawler.search] Skip page {page}")
@@ -194,6 +198,30 @@ class XiaoHongShuCrawler(AbstractCrawler):
                     remaining = max_notes - fetched_for_kw
                     page_items = raw_items[:remaining]
                     fetched_for_kw += len(page_items)
+
+                    for post_item in page_items:
+                        nid = str(post_item.get("id") or "")
+                        if not nid or nid in dup_done_kw:
+                            continue
+                        dup_done_kw.add(nid)
+                        if nid in hist_kws:
+                            card = post_item.get("note_card") or {}
+                            cur_cmt = crawl_opt.parse_count((card.get("interact_info") or {}).get("comment_count"))
+                            prev_cmt = seen.get(nid)
+                            if search_only:
+                                action = "只搜索·照常入库"
+                            elif skip_seen:
+                                action = "跳过详情" + ("·补评论" if config.ENABLE_GET_COMMENTS and prev_cmt is not None and cur_cmt - prev_cmt >= delta_thr else "")
+                            else:
+                                action = "重拉详情"
+                            crawl_opt.record_dup(
+                                "xhs", nid, keyword, hist_kws[nid], prev_cmt, cur_cmt,
+                                title=card.get("display_title") or card.get("title") or "",
+                                url=f"https://www.xiaohongshu.com/explore/{nid}?xsec_token={post_item.get('xsec_token') or ''}&xsec_source=pc_search",
+                                action=action)
+                        lst = hist_kws.setdefault(nid, [])
+                        if keyword not in lst:
+                            lst.append(keyword)
 
                     if search_only:
                         for post_item in page_items:

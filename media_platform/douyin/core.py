@@ -143,7 +143,10 @@ class DouYinCrawler(AbstractCrawler):
         skip_seen = crawl_opt.skip_seen_enabled() and not search_only
         delta_thr = crawl_opt.comment_delta()
         min_cmt = crawl_opt.min_comments()
-        seen = crawl_opt.load_seen("dy") if skip_seen else {}
+        # 重复帖标记始终开启：历史（含今天前几批）采过的作品再次被搜到就记一笔 dup_hits，并在入库记录上打 is_dup
+        seen, hist_kws = crawl_opt.load_history("dy")
+        if not skip_seen:
+            seen = {}
         if skip_seen:
             utils.logger.info(f"[DouYinCrawler.search] skip_seen enabled: {len(seen)} awemes loaded, comment_delta={delta_thr}")
         if search_only:
@@ -157,6 +160,7 @@ class DouYinCrawler(AbstractCrawler):
             page = 0
             fetched_for_kw = 0
             dy_search_id = ""
+            dup_done_kw = set()  # 本词内已判过重复的作品
             while fetched_for_kw < max_notes:
                 if page < start_page:
                     utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
@@ -196,6 +200,23 @@ class DouYinCrawler(AbstractCrawler):
                         continue
                     fetched_for_kw += 1
                     aweme_list.append(aid)
+                    if aid in hist_kws and aid not in dup_done_kw:
+                        cur_c = crawl_opt.parse_count((aweme_info.get("statistics") or {}).get("comment_count"))
+                        prev_c = seen.get(aid)
+                        if search_only:
+                            act = "只搜索·照常入库"
+                        elif skip_seen:
+                            act = "照常入库·" + ("补评论" if prev_c is not None and cur_c >= min_cmt and cur_c - prev_c >= delta_thr else "跳过评论")
+                        else:
+                            act = "照常入库·重抓评论"
+                        rec = crawl_opt.record_dup("dy", aid, keyword, hist_kws[aid], prev_c, cur_c,
+                                                   title=aweme_info.get("desc", ""),
+                                                   url=f"https://www.douyin.com/video/{aid}", action=act)
+                        aweme_info["_dup"] = rec
+                    dup_done_kw.add(aid)
+                    lst = hist_kws.setdefault(aid, [])
+                    if keyword not in lst:
+                        lst.append(keyword)
                     await douyin_store.update_douyin_aweme(aweme_item=aweme_info)
                     if search_only:
                         continue
